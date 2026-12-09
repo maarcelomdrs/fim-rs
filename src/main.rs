@@ -3,20 +3,28 @@
 //! Conceito: guardar o hash SHA-256 de cada arquivo (baseline) e, depois,
 //! recalcular e comparar. Hash diferente = arquivo foi alterado.
 
+mod alert;
+mod baseline;
+mod scan;
+
+use alert::{Alerter, Kind};
+use baseline::{key_from_env, Baseline, Snapshot};
 use clap::{Parser, Subcommand};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use notify::{RecursiveMode, Watcher};
+use scan::{compare, hash_file, rel_path, scan, Diff, Ignore, Skip};
+use std::error::Error;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use notify::{RecursiveMode, Watcher};
-use walkdir::WalkDir;
+
+type Res<T> = Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
-#[command(name = "fim", about = "Monitor de integridade de arquivos (SHA-256)")]
+#[command(
+    name = "fim",
+    about = "Monitor de integridade de arquivos (SHA-256). Defina FIM_KEY para assinar a baseline (HMAC)."
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -27,152 +35,129 @@ enum Cmd {
     /// Cria a baseline (estado "bom") de uma pasta
     Init {
         dir: PathBuf,
-        /// Arquivo onde salvar a baseline
         #[arg(short, long, default_value = "baseline.json")]
         baseline: PathBuf,
+        /// Padrão glob a ignorar (repetível): -i "*.log" -i "target/**"
+        #[arg(short, long)]
+        ignore: Vec<String>,
+        /// Sobrescreve uma baseline existente
+        #[arg(long)]
+        force: bool,
+    },
+    /// Compara a pasta com a baseline e reporta mudanças (uma vez)
+    Check {
+        dir: PathBuf,
+        #[arg(short, long, default_value = "baseline.json")]
+        baseline: PathBuf,
+        /// Grava alertas em JSON Lines neste arquivo
+        #[arg(short, long)]
+        log: Option<PathBuf>,
     },
     /// Monitora a pasta em tempo real e alerta a cada mudança
     Watch {
         dir: PathBuf,
         #[arg(short, long, default_value = "baseline.json")]
         baseline: PathBuf,
+        #[arg(short, long)]
+        log: Option<PathBuf>,
+        /// Notificação do Windows a cada alerta
+        #[arg(long)]
+        toast: bool,
     },
-    /// Compara a pasta com a baseline e reporta mudanças
-    Check {
+    /// Aceita as mudanças atuais como legítimas (atualiza e reassina a baseline)
+    Accept {
         dir: PathBuf,
         #[arg(short, long, default_value = "baseline.json")]
         baseline: PathBuf,
+        /// Não pergunta confirmação
+        #[arg(short, long)]
+        yes: bool,
     },
 }
 
-/// BTreeMap mantém as chaves ordenadas: saída e JSON ficam determinísticos.
-type Snapshot = BTreeMap<String, String>; // caminho relativo -> hash hex
-
-#[derive(Serialize, Deserialize)]
-struct Baseline {
-    files: Snapshot,
+/// Caminho absoluto e estável, igual ao que o sistema reporta nos eventos.
+fn canon(p: &Path) -> Res<PathBuf> {
+    Ok(p.canonicalize()?)
 }
 
-/// Lê o arquivo em blocos e devolve o SHA-256 em hexadecimal.
-/// Em blocos para não carregar arquivos grandes inteiros na memória.
-fn hash_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
+/// Canonicaliza um arquivo que pode ainda não existir (baseline nova, log novo).
+fn canon_future(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
     }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Caminho relativo à pasta monitorada, sempre com "/" (igual no Windows e Linux).
-fn rel_path(dir: &Path, path: &Path) -> String {
-    path.strip_prefix(dir)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-}
-
-/// Percorre a pasta e gera o snapshot atual. Arquivos ilegíveis viram aviso, não crash.
-fn scan(dir: &Path) -> Snapshot {
-    let mut snap = Snapshot::new();
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let rel = rel_path(dir, entry.path());
-        match hash_file(entry.path()) {
-            Ok(h) => {
-                snap.insert(rel, h);
-            }
-            Err(e) => eprintln!("aviso: não consegui ler {rel}: {e}"),
-        }
-    }
-    snap
-}
-
-/// Resultado da comparação baseline x estado atual.
-#[derive(Default, Debug, PartialEq)]
-struct Diff {
-    added: Vec<String>,
-    removed: Vec<String>,
-    modified: Vec<String>,
-}
-
-impl Diff {
-    fn is_clean(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.modified.is_empty()
+    let parent = p.parent().filter(|x| !x.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match (parent.canonicalize(), p.file_name()) {
+        (Ok(d), Some(n)) => d.join(n),
+        _ => p.to_path_buf(),
     }
 }
 
-fn compare(old: &Snapshot, new: &Snapshot) -> Diff {
-    let mut d = Diff::default();
-    for (path, hash) in new {
-        match old.get(path) {
-            None => d.added.push(path.clone()),
-            Some(h) if h != hash => d.modified.push(path.clone()),
-            _ => {}
-        }
+fn print_diff(diff: &Diff, alerter: &mut Alerter) {
+    for p in &diff.modified {
+        alerter.emit(Kind::Modified, p);
     }
-    for path in old.keys() {
-        if !new.contains_key(path) {
-            d.removed.push(path.clone());
-        }
+    for p in &diff.added {
+        alerter.emit(Kind::New, p);
     }
-    d
+    for p in &diff.removed {
+        alerter.emit(Kind::Removed, p);
+    }
 }
 
 /// Reage a UM caminho que o sistema disse ter mudado. Compara com o estado
 /// em memória e atualiza esse estado, então eventos repetidos (editores
 /// costumam disparar vários por save) não geram alerta duplicado.
-fn handle_path(dir: &Path, path: &Path, state: &mut Snapshot) -> Option<String> {
+fn handle_path(dir: &Path, path: &Path, state: &mut Snapshot, ignore: &Ignore, skip: &Skip) -> Option<(Kind, String)> {
+    if skip.contains(path) || path.is_dir() {
+        return None;
+    }
     let rel = rel_path(dir, path);
-    if path.is_dir() {
+    if ignore.matches(&rel) {
         return None;
     }
     if !path.exists() {
-        return state.remove(&rel).map(|_| format!("[REMOVIDO]   {rel}"));
+        return state.remove(&rel).map(|_| (Kind::Removed, rel));
     }
-    let hash = hash_file(path).ok()?; // arquivo ainda sendo escrito/travado: ignora, vem outro evento
+    let hash = hash_file(path).ok()?; // arquivo ainda sendo escrito/travado: vem outro evento
     match state.insert(rel.clone(), hash.clone()) {
-        None => Some(format!("[NOVO]       {rel}")),
-        Some(old) if old != hash => Some(format!("[MODIFICADO] {rel}")),
+        None => Some((Kind::New, rel)),
+        Some(old) if old != hash => Some((Kind::Modified, rel)),
         _ => None,
     }
 }
 
-/// Fica escutando a pasta e imprime alertas na hora. Ctrl+C para sair.
-fn watch(dir: &Path, baseline: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let mut state = serde_json::from_str::<Baseline>(&fs::read_to_string(baseline)?)?.files;
-    let dir = dir.canonicalize()?; // caminho absoluto, igual ao que o sistema reporta
+fn watch(dir: &Path, baseline_path: &Path, log: Option<&Path>, toast: bool) -> Res<()> {
+    let key = key_from_env();
+    let b = Baseline::load(baseline_path, key.as_deref())?;
+    let ignore = Ignore::new(&b.ignore)?;
+    let dir = canon(dir)?;
+    let mut alerter = Alerter::new(log, toast)?;
+    let skip = Skip::new(&[canon_future(baseline_path), log.map(canon_future).unwrap_or_default()]);
 
     // Estado inicial: mostra o que já mudou desde a baseline antes de escutar.
-    let diff = compare(&state, &scan(&dir));
-    for p in diff.modified.iter().chain(&diff.added).chain(&diff.removed) {
-        println!("[JÁ ALTERADO] {p}");
+    let mut state = scan(&dir, &ignore, &skip);
+    let pending = compare(&b.files, &state);
+    for p in pending.modified.iter().chain(&pending.added).chain(&pending.removed) {
+        alerter.emit(Kind::Pending, p);
     }
-    state = scan(&dir);
 
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
     watcher.watch(&dir, RecursiveMode::Recursive)?;
     let shown = dir.display().to_string();
     println!(
-        "Monitorando {} ({} arquivos). Ctrl+C para sair.",
+        "Monitorando {} ({} arquivos, baseline {}). Ctrl+C para sair.",
         shown.trim_start_matches(r"\\?\"), // prefixo interno do Windows, só estética
-        state.len()
+        state.len(),
+        if b.hmac.is_some() { "assinada" } else { "SEM assinatura" }
     );
 
     for res in rx {
         match res {
             Ok(event) => {
                 for path in &event.paths {
-                    if let Some(msg) = handle_path(&dir, path, &mut state) {
-                        println!("{msg}");
+                    if let Some((kind, rel)) = handle_path(&dir, path, &mut state, &ignore, &skip) {
+                        alerter.emit(kind, &rel);
                     }
                 }
             }
@@ -182,32 +167,65 @@ fn watch(dir: &Path, baseline: &Path) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
+/// Retorna Ok(true) se tudo íntegro, Ok(false) se houve mudança.
+fn run(cli: Cli) -> Res<bool> {
+    let key = key_from_env();
     match cli.cmd {
-        Cmd::Init { dir, baseline } => {
-            let files = scan(&dir);
-            fs::write(&baseline, serde_json::to_string_pretty(&Baseline { files: files.clone() })?)?;
-            println!("Baseline criada: {} arquivos -> {}", files.len(), baseline.display());
+        Cmd::Init { dir, baseline, ignore, force } => {
+            if baseline.exists() && !force {
+                return Err(format!("{} já existe; use --force para sobrescrever", baseline.display()).into());
+            }
+            let dir = canon(&dir)?;
+            let skip = Skip::new(&[canon_future(&baseline)]);
+            let files = scan(&dir, &Ignore::new(&ignore)?, &skip);
+            let n = files.len();
+            let b = Baseline::new(files, ignore, key.as_deref())?;
+            b.save(&baseline)?;
+            println!(
+                "Baseline criada: {n} arquivos -> {} ({})",
+                baseline.display(),
+                if b.hmac.is_some() { "assinada com HMAC" } else { "SEM assinatura: defina FIM_KEY" }
+            );
             Ok(true)
         }
-        Cmd::Check { dir, baseline } => {
-            let old: Baseline = serde_json::from_str(&fs::read_to_string(&baseline)?)?;
-            let diff = compare(&old.files, &scan(&dir));
-            for p in &diff.modified {
-                println!("[MODIFICADO] {p}");
-            }
-            for p in &diff.added {
-                println!("[NOVO]       {p}");
-            }
-            for p in &diff.removed {
-                println!("[REMOVIDO]   {p}");
-            }
+        Cmd::Check { dir, baseline, log } => {
+            let b = Baseline::load(&baseline, key.as_deref())?;
+            let dir = canon(&dir)?;
+            let mut alerter = Alerter::new(log.as_deref(), false)?;
+            let skip = Skip::new(&[canon_future(&baseline), log.as_deref().map(canon_future).unwrap_or_default()]);
+            let diff = compare(&b.files, &scan(&dir, &Ignore::new(&b.ignore)?, &skip));
+            print_diff(&diff, &mut alerter);
             if diff.is_clean() {
                 println!("OK: nenhuma alteração.");
             }
             Ok(diff.is_clean())
         }
-        Cmd::Watch { dir, baseline } => watch(&dir, &baseline).map(|_| true),
+        Cmd::Watch { dir, baseline, log, toast } => watch(&dir, &baseline, log.as_deref(), toast).map(|_| true),
+        Cmd::Accept { dir, baseline, yes } => {
+            let b = Baseline::load(&baseline, key.as_deref())?; // só aceita sobre baseline íntegra
+            let dir = canon(&dir)?;
+            let skip = Skip::new(&[canon_future(&baseline)]);
+            let atual = scan(&dir, &Ignore::new(&b.ignore)?, &skip);
+            let diff = compare(&b.files, &atual);
+            if diff.is_clean() {
+                println!("Nada a aceitar: baseline já está igual ao estado atual.");
+                return Ok(true);
+            }
+            print_diff(&diff, &mut Alerter::new(None, false)?);
+            if !yes {
+                print!("Aceitar essas mudanças como legítimas? [s/N] ");
+                io::stdout().flush()?;
+                let mut resp = String::new();
+                io::stdin().read_line(&mut resp)?;
+                if !resp.trim().eq_ignore_ascii_case("s") {
+                    println!("Cancelado. Baseline intacta.");
+                    return Ok(false);
+                }
+            }
+            Baseline::new(atual, b.ignore, key.as_deref())?.save(&baseline)?;
+            println!("Baseline atualizada.");
+            Ok(true)
+        }
     }
 }
 
@@ -221,41 +239,5 @@ fn main() -> ExitCode {
             eprintln!("erro: {e}");
             ExitCode::from(2)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn snap(items: &[(&str, &str)]) -> Snapshot {
-        items.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
-    }
-
-    #[test]
-    fn detecta_modificado_novo_e_removido() {
-        let old = snap(&[("a", "1"), ("b", "2"), ("c", "3")]);
-        let new = snap(&[("a", "1"), ("b", "X"), ("d", "4")]);
-        let d = compare(&old, &new);
-        assert_eq!(d.modified, vec!["b"]);
-        assert_eq!(d.added, vec!["d"]);
-        assert_eq!(d.removed, vec!["c"]);
-    }
-
-    #[test]
-    fn iguais_nao_geram_diferenca() {
-        let s = snap(&[("a", "1")]);
-        assert!(compare(&s, &s).is_clean());
-    }
-
-    #[test]
-    fn hash_conhecido_de_abc() {
-        let p = std::env::temp_dir().join("fim_teste_abc.txt");
-        fs::write(&p, "abc").unwrap();
-        assert_eq!(
-            hash_file(&p).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        fs::remove_file(p).ok();
     }
 }
