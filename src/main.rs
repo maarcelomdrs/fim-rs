@@ -11,6 +11,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
+use notify::{RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
 #[derive(Parser)]
@@ -26,6 +28,12 @@ enum Cmd {
     Init {
         dir: PathBuf,
         /// Arquivo onde salvar a baseline
+        #[arg(short, long, default_value = "baseline.json")]
+        baseline: PathBuf,
+    },
+    /// Monitora a pasta em tempo real e alerta a cada mudança
+    Watch {
+        dir: PathBuf,
         #[arg(short, long, default_value = "baseline.json")]
         baseline: PathBuf,
     },
@@ -61,6 +69,14 @@ fn hash_file(path: &Path) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Caminho relativo à pasta monitorada, sempre com "/" (igual no Windows e Linux).
+fn rel_path(dir: &Path, path: &Path) -> String {
+    path.strip_prefix(dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Percorre a pasta e gera o snapshot atual. Arquivos ilegíveis viram aviso, não crash.
 fn scan(dir: &Path) -> Snapshot {
     let mut snap = Snapshot::new();
@@ -68,12 +84,7 @@ fn scan(dir: &Path) -> Snapshot {
         if !entry.file_type().is_file() {
             continue;
         }
-        let rel = entry
-            .path()
-            .strip_prefix(dir)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .replace('\\', "/"); // mesmo formato no Windows e Linux
+        let rel = rel_path(dir, entry.path());
         match hash_file(entry.path()) {
             Ok(h) => {
                 snap.insert(rel, h);
@@ -115,6 +126,62 @@ fn compare(old: &Snapshot, new: &Snapshot) -> Diff {
     d
 }
 
+/// Reage a UM caminho que o sistema disse ter mudado. Compara com o estado
+/// em memória e atualiza esse estado, então eventos repetidos (editores
+/// costumam disparar vários por save) não geram alerta duplicado.
+fn handle_path(dir: &Path, path: &Path, state: &mut Snapshot) -> Option<String> {
+    let rel = rel_path(dir, path);
+    if path.is_dir() {
+        return None;
+    }
+    if !path.exists() {
+        return state.remove(&rel).map(|_| format!("[REMOVIDO]   {rel}"));
+    }
+    let hash = hash_file(path).ok()?; // arquivo ainda sendo escrito/travado: ignora, vem outro evento
+    match state.insert(rel.clone(), hash.clone()) {
+        None => Some(format!("[NOVO]       {rel}")),
+        Some(old) if old != hash => Some(format!("[MODIFICADO] {rel}")),
+        _ => None,
+    }
+}
+
+/// Fica escutando a pasta e imprime alertas na hora. Ctrl+C para sair.
+fn watch(dir: &Path, baseline: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = serde_json::from_str::<Baseline>(&fs::read_to_string(baseline)?)?.files;
+    let dir = dir.canonicalize()?; // caminho absoluto, igual ao que o sistema reporta
+
+    // Estado inicial: mostra o que já mudou desde a baseline antes de escutar.
+    let diff = compare(&state, &scan(&dir));
+    for p in diff.modified.iter().chain(&diff.added).chain(&diff.removed) {
+        println!("[JÁ ALTERADO] {p}");
+    }
+    state = scan(&dir);
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(tx)?;
+    watcher.watch(&dir, RecursiveMode::Recursive)?;
+    let shown = dir.display().to_string();
+    println!(
+        "Monitorando {} ({} arquivos). Ctrl+C para sair.",
+        shown.trim_start_matches(r"\\?\"), // prefixo interno do Windows, só estética
+        state.len()
+    );
+
+    for res in rx {
+        match res {
+            Ok(event) => {
+                for path in &event.paths {
+                    if let Some(msg) = handle_path(&dir, path, &mut state) {
+                        println!("{msg}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("erro do watcher: {e}"),
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     match cli.cmd {
         Cmd::Init { dir, baseline } => {
@@ -140,6 +207,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             }
             Ok(diff.is_clean())
         }
+        Cmd::Watch { dir, baseline } => watch(&dir, &baseline).map(|_| true),
     }
 }
 
